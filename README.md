@@ -37,5 +37,4 @@ All analyses are based on two-dimensional (2D) rock images.
 │   └── expanded_gt/             # Corresponding binary fracture masks (.png / .jpg / .jpeg)
 ├── predictions-AHED/            # Generated automatically: predicted masks, CSV metrics, Excel loss log
 ├── requirements.txt
-├── LICENSE
 └── README.md
