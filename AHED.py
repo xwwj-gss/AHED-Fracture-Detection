@@ -8,6 +8,15 @@ import cv2
 from PIL import Image
 from pathlib import Path
 from sklearn.model_selection import train_test_split
+
+# ================= 0. CUDA DLL 路径必须在 import tensorflow 之前配置 =================
+# 与 model-compare.py 一致，避免 Windows 上 list_physical_devices('GPU') 返回空列表
+from src.utils.cuda_runtime import configure_cuda_search_paths
+configure_cuda_search_paths()
+
+import tensorflow as tf
+from src.utils.device import configure_device
+
 from keras import backend as K
 from keras import callbacks
 from keras import optimizers
@@ -18,35 +27,37 @@ from openpyxl import Workbook
 from src.networks.ahed import hed
 
 
-# ================= 0. 显式 GPU 配置 =================
-def configure_gpu():
-    """显式配置 GPU：列出设备、启用显存按需增长，避免一次性占满。
-    若设置了环境变量 CRACK_REQUIRE_GPU=1 且无 GPU，则直接报错退出。"""
-    try:
-        import tensorflow as tf
-    except ImportError:
-        print("[GPU] 未找到 TensorFlow，跳过 GPU 配置")
-        return False
+# ================= 0.0 随机种子（仅此一项改动） =================
+# 与 model-compare.py 对齐：支持 CRACK_SEED 环境变量，默认 42
+SEED = int(os.environ.get('CRACK_SEED', '42'))
 
-    gpus = tf.config.list_physical_devices('GPU')
-    if not gpus:
-        print("[GPU] 未检测到可用 GPU，将回退到 CPU 运行")
-        if os.environ.get('CRACK_REQUIRE_GPU') == '1':
-            raise RuntimeError('CRACK_REQUIRE_GPU=1 但未检测到任何 GPU')
-        return False
 
-    for gpu in gpus:
-        try:
-            tf.config.experimental.set_memory_growth(gpu, True)
-        except Exception as exc:
-            print(f"[GPU] 无法为 {gpu.name} 开启 memory_growth: {exc}")
+def set_global_seed(seed):
+    """固定 Python / NumPy / TensorFlow 的全局随机种子。
+    必须在构建模型（hed() 权重初始化）之前调用。
+    注意：如需更强的跨设备可复现性，可另行启用
+    tf.config.experimental.enable_op_determinism()（可能降低 GPU 速度）。"""
+    random.seed(seed)
+    np.random.seed(seed)
+    tf.random.set_seed(seed)
+    print(f"[SEED] 已固定随机种子: {seed}", flush=True)
 
-    print(f"[GPU] 检测到 {len(gpus)} 个 GPU: {[g.name for g in gpus]}")
-    try:
-        print(f"[GPU] 全部物理设备: {tf.config.list_physical_devices()}")
-    except Exception:
-        pass
-    return True
+
+# ================= 0.1 设备选择：强制 GPU =================
+# 默认要求 GPU。设 CRACK_REQUIRE_GPU=0 才允许在无 GPU 时使用 CPU。
+REQUIRE_GPU = os.environ.get('CRACK_REQUIRE_GPU', '1') != '0'
+GPU_INDEX = int(os.environ.get('CRACK_GPU_INDEX', '0'))
+COMPUTE_DEVICE = None
+
+
+def get_compute_device():
+    """惰性解析并缓存计算设备（如 /GPU:0 或 /CPU:0）。
+    默认 require_gpu=True：检测不到 GPU 直接抛错，绝不静默回退 CPU。"""
+    global COMPUTE_DEVICE
+    if COMPUTE_DEVICE is None:
+        COMPUTE_DEVICE = configure_device(require_gpu=REQUIRE_GPU, gpu_index=GPU_INDEX)
+        print(f"[DEVICE] 使用计算设备: {COMPUTE_DEVICE}", flush=True)
+    return COMPUTE_DEVICE
 
 
 # ================= 1. 全局路径与参数配置（相对路径） =================
@@ -56,7 +67,7 @@ PROJECT_DIR = BASE_DIR                        # .../methods-paper
 
 IMG_DIR = PROJECT_DIR / 'data' / 'expanded_data'    # 训练图像
 GT_DIR = PROJECT_DIR / 'data' / 'expanded_gt'       # 标注 mask
-PRED_FOLDER = PROJECT_DIR / 'predictions-AHED'
+PRED_FOLDER = PROJECT_DIR / 'predictions-AHED-GPU-seed'
 OUTPUT_CSV_FILE = PRED_FOLDER / 'evaluation_results.csv'
 LOSS_EXCEL_FILE = PRED_FOLDER / 'training_loss.xlsx'
 
@@ -194,29 +205,32 @@ def save_losses_to_excel(history, epoch_times, total_time):
 
 def train_model(train_pairs):
     print("=== 开始模型训练 ===")
-    model = hed()
+    device = get_compute_device()
 
-    model.compile(
-        optimizer=optimizers.Adam(learning_rate=LEARNING_RATE),
-        loss=binary_crossentropy,
-        loss_weights=[1.0, 0.5, 0.5, 0.5, 0.5, 0.5]
-    )
+    with tf.device(device):
+        model = hed()
 
-    steps_per_epoch = max(1, len(train_pairs) // BATCH_SIZE)
-    reduce_lr = callbacks.ReduceLROnPlateau(
-        monitor='loss', factor=0.5, patience=5, min_lr=1e-6
-    )
-    metrics_cb = TrainingMetricsCallback()
+        model.compile(
+            optimizer=optimizers.Adam(learning_rate=LEARNING_RATE),
+            loss=binary_crossentropy,
+            loss_weights=[1.0, 0.5, 0.5, 0.5, 0.5, 0.5]
+        )
 
-    t0 = time.perf_counter()
-    history = model.fit(
-        data_generator(train_pairs, BATCH_SIZE, is_train=True),
-        steps_per_epoch=steps_per_epoch,
-        epochs=EPOCHS,
-        callbacks=[reduce_lr, metrics_cb],
-        verbose=1
-    )
-    total_time = time.perf_counter() - t0
+        steps_per_epoch = max(1, len(train_pairs) // BATCH_SIZE)
+        reduce_lr = callbacks.ReduceLROnPlateau(
+            monitor='loss', factor=0.5, patience=5, min_lr=1e-6
+        )
+        metrics_cb = TrainingMetricsCallback()
+
+        t0 = time.perf_counter()
+        history = model.fit(
+            data_generator(train_pairs, BATCH_SIZE, is_train=True),
+            steps_per_epoch=steps_per_epoch,
+            epochs=EPOCHS,
+            callbacks=[reduce_lr, metrics_cb],
+            verbose=1
+        )
+        total_time = time.perf_counter() - t0
 
     print(f"=== 训练完成，总耗时 {total_time:.1f} 秒 "
           f"(平均 {total_time / max(1, EPOCHS):.1f} 秒/epoch) ===")
@@ -228,6 +242,8 @@ def train_model(train_pairs):
 # ================= 6. 模型测试 (输出图片) =================
 def predict_images(model, test_pairs):
     print("=== 开始测试并输出图像 ===")
+    device = get_compute_device()
+
     for img_path, _ in test_pairs:
         name = os.path.basename(img_path)
         im = Image.open(img_path)
@@ -236,7 +252,8 @@ def predict_images(model, test_pairs):
         x_input = preprocess_image(img_path, is_mask=False)
         x_batch = np.expand_dims(x_input, axis=0)
 
-        prediction = model.predict(x_batch)
+        with tf.device(device):
+            prediction = model.predict(x_batch, verbose=0)
 
         mask = np.zeros((IMG_SIZE, IMG_SIZE))
         for p in prediction:
@@ -309,8 +326,8 @@ def evaluate_results(test_pairs):
 
 # ================= 8. 主程序运行 =================
 if __name__ == "__main__":
-    # 1) 显式 GPU 配置（必须在任何 TF 计算/backend 初始化之前）
-    configure_gpu()
+    # 1) 显式解析并校验设备（必须在 Keras 后端初始化之前）
+    get_compute_device()
 
     K.set_image_data_format('channels_last')
 
