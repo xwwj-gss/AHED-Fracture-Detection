@@ -27,6 +27,7 @@ All analyses are based on two-dimensional (2D) rock images.
 ```text
 .
 ├── AHED.py                      # Main entry point: data split, training, prediction, and evaluation
+├── fracture_analysis.py         # Geometry quantification from binary masks: skeleton -> polyline -> width
 ├── src/
 │   └── networks/
 │       ├── __init__.py
