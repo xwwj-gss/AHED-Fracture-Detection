@@ -20,7 +20,7 @@ All analyses are based on two-dimensional (2D) rock images.
 - Deep learning framework: TensorFlow / Keras (Python 3.8+)
 - Image processing: OpenCV (`opencv-python`), Pillow (`Pillow`)
 - Data handling and metrics: NumPy, scikit-learn, openpyxl
-- Optional GPU support: CUDA-enabled GPU (TensorFlow detects physical GPUs automatically)
+- GPU support: CUDA-enabled GPU (TensorFlow detects physical GPUs automatically)
 
 ## Repository Structure
 
